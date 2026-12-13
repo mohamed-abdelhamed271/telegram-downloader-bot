@@ -4,6 +4,12 @@ Telegram downloader bot for Mohamed.
 
 Send the bot any social-media link (TikTok, YouTube, Instagram, Facebook,
 X, SoundCloud, ...) and it downloads the media and sends it back.
+Features:
+  - Quality choice: inline buttons for every available height + audio only.
+  - Audio only: best audio stream, or cobalt audio mode as fallback.
+  - Direct video links (.mp4/.mov/.webm/.mkv or video/* content-type)
+    are downloaded straight, no resolve step.
+  - TikTok links download immediately, no watermark (tikwm).
 
 Backends (already running, free):
   - yt-dlp servers: Railway first, then Render.
@@ -11,6 +17,7 @@ Backends (already running, free):
       POST /merge   {url,height} -> {job_id, ...}
       GET  /job/<id>             -> {status, file_url, title, height, filesize}
   - cobalt server: POST {url, videoQuality} -> {status, url} | {status:"picker", picker:[...]}
+                   POST {url, downloadMode:"audio"} -> {status, url}
   - TikTok: tikwm API first for a no-watermark copy.
 
 Telegram bots can only send files up to 50 MB, so anything bigger is
@@ -28,12 +35,15 @@ import asyncio
 import os
 import re
 import tempfile
+import time
+from urllib.parse import unquote, urlparse
 
 import httpx
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -57,9 +67,16 @@ TIKWM_API = "https://www.tikwm.com/api/"
 
 MAX_SEND_BYTES = 49 * 1024 * 1024  # stay safely under Telegram's 50 MB bot limit
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
+DIRECT_VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv")
+SESSION_TTL = 30 * 60  # quality-choice sessions expire after 30 minutes
+MAX_QUALITY_BUTTONS = 6
 
 # One download per user at a time, so the free backends are not overloaded.
+# The lock covers actual downloading only, not waiting for a button tap.
 _busy_users: set[int] = set()
+
+# Pending quality choices: chat_id -> {url, base, formats, title, ts}
+_sessions: dict[int, dict] = {}
 
 # ------------------------------------------------------------- Arabic text -
 
@@ -67,6 +84,9 @@ TXT_START = (
     "أهلاً بيك 👋\n"
     "ابعتلي أي لينك من السوشيال ميديا — تيك توك، يوتيوب، انستجرام، "
     "فيسبوك، إكس، وغيرهم — وأنا أنزّلهولك على طول 🎬\n\n"
+    "هتختار الجودة بنفسك من أزرار هتظهرلك، وفيه اختيار «🎵 صوت بس» "
+    "لو عايز الصوت لوحده. ولو معاك لينك فيديو مباشر (mp4 وكده) "
+    "ابعته وهينزّل على طول من غير لف.\n\n"
     "ملحوظة: أول طلب بعد فترة سكون ممكن ياخد وقت شوية عشان السيرفرات "
     "المجانية بتنام، فاستنى عليّا حبة 😴"
 )
@@ -74,6 +94,9 @@ TXT_HINT = "ابعتلي لينك فيديو أو صوت من أي منصة وأ
 TXT_BUSY = "استنى عليّا، أنا شغال على اللينك اللي قبله دلوقتي ⏳"
 TXT_DOWNLOADING = "⏳ بنزّل..."
 TXT_MERGING = "⏳ الفيديو محتاج دمج صوت وصورة، استنى عليّا شوية..."
+TXT_CHOOSE = "اختار الجودة اللي عايزها 👇"
+TXT_STALE = "اللينك ده قديم، ابعته تاني 🔄"
+TXT_NO_AUDIO = "معرفتش أطلع نسخة صوت بس من اللينك ده 😔 جرّب جودة فيديو أو لينك تاني."
 TXT_TOO_BIG = (
     "الفيديو أكبر من 50 ميجا، وتيليجرام مش بيسمح للبوتات تبعت أكبر من كده.\n"
     "نزّله من اللينك ده مباشرة 👇\n{url}"
@@ -101,6 +124,32 @@ def _has_video(fmt: dict) -> bool:
 
 def _has_audio(fmt: dict) -> bool:
     return (fmt.get("acodec") or "none") != "none"
+
+
+def _direct_video_ext(url: str) -> str | None:
+    """Extension if the URL path itself points at a video file, else None."""
+    path = unquote(urlparse(url).path).lower()
+    for ext in DIRECT_VIDEO_EXTS:
+        if path.endswith(ext):
+            return ext
+    return None
+
+
+async def _is_direct_video(client: httpx.AsyncClient, url: str) -> str | None:
+    """Return a file suffix if url is a direct video link: either the path
+    ends in a video extension, or a HEAD request says content-type video/*."""
+    ext = _direct_video_ext(url)
+    if ext:
+        return ext
+    try:
+        resp = await client.head(url, follow_redirects=True, timeout=15)
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if ctype.startswith("video/"):
+            subtype = ctype.split("/", 1)[1]
+            return f".{subtype}" if subtype.isalnum() else ".mp4"
+    except Exception:
+        pass
+    return None
 
 
 async def _download_to_file(
@@ -134,17 +183,17 @@ async def _download_to_file(
         return None
 
 
-async def _send_media_file(update: Update, path: str, kind: str, caption: str) -> bool:
+async def _send_media_file(message: Message, path: str, kind: str, caption: str) -> bool:
     """Send a downloaded file as video/audio/photo. True on success."""
     caption = (caption or "")[:1024]
     try:
         with open(path, "rb") as fh:
             if kind == "audio":
-                await update.message.reply_audio(fh, caption=caption or None)
+                await message.reply_audio(fh, caption=caption or None)
             elif kind == "photo":
-                await update.message.reply_photo(fh, caption=caption or None)
+                await message.reply_photo(fh, caption=caption or None)
             else:
-                await update.message.reply_video(
+                await message.reply_video(
                     fh, caption=caption or None, supports_streaming=True
                 )
         return True
@@ -153,20 +202,32 @@ async def _send_media_file(update: Update, path: str, kind: str, caption: str) -
 
 
 async def _fetch_and_send(
-    update: Update, client: httpx.AsyncClient, media_url: str, kind: str, caption: str
+    message: Message,
+    client: httpx.AsyncClient,
+    media_url: str,
+    kind: str,
+    caption: str,
+    suffix: str | None = None,
 ) -> str:
     """Download media_url and send it. Returns 'sent', 'too_big', or 'failed'."""
-    suffix = {"audio": ".mp3", "photo": ".jpg"}.get(kind, ".mp4")
+    if not suffix:
+        suffix = {"audio": ".mp3", "photo": ".jpg"}.get(kind, ".mp4")
     path = await _download_to_file(client, media_url, suffix, MAX_SEND_BYTES)
     if path is None:
         return "too_big"
     try:
-        return "sent" if await _send_media_file(update, path, kind, caption) else "failed"
+        return "sent" if await _send_media_file(message, path, kind, caption) else "failed"
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+
+
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers={"User-Agent": "Mozilla/5.0 (compatible; MusllimDownloaderBot/1.0)"}
+    )
 
 
 # --------------------------------------------------------------- backends --
@@ -229,12 +290,19 @@ async def _ytdlp_merge(
     return None
 
 
-async def _cobalt(client: httpx.AsyncClient, url: str) -> dict | None:
+async def _cobalt(
+    client: httpx.AsyncClient, url: str, audio_only: bool = False
+) -> dict | None:
     """cobalt fallback. Returns {url, kind} or None."""
+    payload = (
+        {"url": url, "downloadMode": "audio", "audioFormat": "mp3"}
+        if audio_only
+        else {"url": url, "videoQuality": "1080"}
+    )
     try:
         resp = await client.post(
             COBALT_URL,
-            json={"url": url, "videoQuality": "1080"},
+            json=payload,
             headers={"Accept": "application/json"},
             timeout=120,
         )
@@ -244,7 +312,7 @@ async def _cobalt(client: httpx.AsyncClient, url: str) -> dict | None:
 
     status = data.get("status")
     if status in ("tunnel", "redirect", "stream") and data.get("url"):
-        return {"url": data["url"], "kind": "video"}
+        return {"url": data["url"], "kind": "audio" if audio_only else "video"}
     if status == "picker" and data.get("picker"):
         first = data["picker"][0]
         kind = "photo" if first.get("type") == "photo" else "video"
@@ -256,9 +324,31 @@ async def _cobalt(client: httpx.AsyncClient, url: str) -> dict | None:
 # ------------------------------------------------------------ main logic ---
 
 
+def _quality_keyboard(formats: list[dict]) -> InlineKeyboardMarkup | None:
+    """Buttons for each available video height (desc, deduped) + audio only.
+    None if the resolve result has no video heights at all."""
+    heights = sorted(
+        {
+            int(f["height"])
+            for f in formats
+            if _has_video(f) and isinstance(f.get("height"), (int, float)) and f["height"] > 0
+        },
+        reverse=True,
+    )[:MAX_QUALITY_BUTTONS]
+    if not heights:
+        return None
+    buttons = [
+        InlineKeyboardButton(f"🎬 {h}p", callback_data=f"dl:q:{h}") for h in heights
+    ]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton("🎵 صوت بس", callback_data="dl:audio")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def _handle_url(update: Update, url: str) -> None:
-    progress = await update.message.reply_text(TXT_DOWNLOADING)
-    await update.message.chat.send_action(ChatAction.UPLOAD_VIDEO)
+    message = update.message
+    progress = await message.reply_text(TXT_DOWNLOADING)
+    await message.chat.send_action(ChatAction.UPLOAD_VIDEO)
 
     async def finish(text: str | None = None) -> None:
         try:
@@ -269,15 +359,25 @@ async def _handle_url(update: Update, url: str) -> None:
         except Exception:
             pass
 
-    async with httpx.AsyncClient(
-        headers={"User-Agent": "Mozilla/5.0 (compatible; MusllimDownloaderBot/1.0)"}
-    ) as client:
-        # 1) TikTok: no-watermark copy first.
+    async with _new_client() as client:
+        # 1) Direct video link: download straight, no resolve needed.
+        suffix = await _is_direct_video(client, url)
+        if suffix:
+            result = await _fetch_and_send(message, client, url, "video", "", suffix)
+            if result == "sent":
+                await finish()
+            elif result == "too_big":
+                await finish(TXT_TOO_BIG.format(url=url))
+            else:
+                await finish(TXT_FAILED)
+            return
+
+        # 2) TikTok: no-watermark copy first, immediate download.
         if _is_tiktok(url):
             tik = await _tikwm(client, url)
             if tik:
                 result = await _fetch_and_send(
-                    update, client, tik["play"], "video", tik["title"]
+                    message, client, tik["play"], "video", tik["title"]
                 )
                 if result == "sent":
                     await finish()
@@ -287,70 +387,38 @@ async def _handle_url(update: Update, url: str) -> None:
                     return
                 # else fall through to yt-dlp
 
-        # 2) yt-dlp servers.
+        # 3) yt-dlp servers: resolve, then offer quality buttons.
         resolved = await _ytdlp_resolve(client, url)
         if resolved:
             base, data = resolved
             title = data.get("title") or ""
             formats = [f for f in data["formats"] if f.get("url")]
 
-            combined = [f for f in formats if _has_video(f) and _has_audio(f)]
-            video_only = [f for f in formats if _has_video(f) and not _has_audio(f)]
-            audio_only = [f for f in formats if _has_audio(f) and not _has_video(f)]
-
-            # Best combined (audio+video) format that fits Telegram's limit.
-            fits = [
-                f
-                for f in combined
-                if _fmt_size(f) is None or _fmt_size(f) <= MAX_SEND_BYTES
-            ]
-            if fits:
-                best = max(fits, key=lambda f: f.get("height") or 0)
-                result = await _fetch_and_send(update, client, best["url"], "video", title)
-                if result == "sent":
-                    await finish()
-                    return
-                if result == "too_big" and not video_only:
-                    await finish(TXT_TOO_BIG.format(url=best["url"]))
-                    return
-                # too big / failed but separate streams exist -> try merge below
-
-            # Separate streams (typical YouTube): merge server-side at 720p
-            # (1080p usually blows the 50 MB limit; merge guard is 700 MB).
-            if video_only:
+            keyboard = _quality_keyboard(formats)
+            if keyboard:
+                _sessions[message.chat_id] = {
+                    "url": url,
+                    "base": base,
+                    "formats": formats,
+                    "title": title,
+                    "ts": time.time(),
+                }
+                text = f"🎬 {title}\n{TXT_CHOOSE}" if title else TXT_CHOOSE
                 try:
-                    await progress.edit_text(TXT_MERGING)
+                    await progress.edit_text(text[:1024], reply_markup=keyboard)
                 except Exception:
-                    pass
-                job = await _ytdlp_merge(client, base, url, height=720)
-                if job:
-                    file_url = job["file_url"]
-                    if not file_url.startswith("http"):
-                        file_url = base + file_url
-                    size = job.get("filesize")
-                    if isinstance(size, (int, float)) and size > MAX_SEND_BYTES:
-                        await finish(TXT_TOO_BIG.format(url=file_url))
-                        return
-                    result = await _fetch_and_send(
-                        update, client, file_url, "video", job.get("title") or title
-                    )
-                    if result == "sent":
-                        await finish()
-                        return
-                    if result == "too_big":
-                        await finish(TXT_TOO_BIG.format(url=file_url))
-                        return
-
-            # Combined exists but is simply too big: hand over the direct link.
-            if combined:
-                best = max(combined, key=lambda f: f.get("height") or 0)
-                await finish(TXT_TOO_BIG.format(url=best["url"]))
+                    await message.reply_text(text[:1024], reply_markup=keyboard)
+                    await finish()
                 return
 
-            # Audio-only result (e.g. SoundCloud).
+            # No video heights: audio-only result (e.g. SoundCloud), send now.
+            audio_only = [f for f in formats if _has_audio(f) and not _has_video(f)]
             if audio_only:
                 best = max(audio_only, key=lambda f: _fmt_size(f) or 0)
-                result = await _fetch_and_send(update, client, best["url"], "audio", title)
+                ext = (best.get("ext") or "mp3").lstrip(".")
+                result = await _fetch_and_send(
+                    message, client, best["url"], "audio", title, f".{ext}"
+                )
                 if result == "sent":
                     await finish()
                     return
@@ -358,10 +426,10 @@ async def _handle_url(update: Update, url: str) -> None:
                     await finish(TXT_TOO_BIG.format(url=best["url"]))
                     return
 
-        # 3) cobalt fallback.
+        # 4) cobalt fallback.
         cob = await _cobalt(client, url)
         if cob:
-            result = await _fetch_and_send(update, client, cob["url"], cob["kind"], "")
+            result = await _fetch_and_send(message, client, cob["url"], cob["kind"], "")
             if result == "sent":
                 await finish()
                 return
@@ -370,6 +438,129 @@ async def _handle_url(update: Update, url: str) -> None:
                 return
 
     await finish(TXT_FAILED)
+
+
+async def _download_quality(
+    message: Message, progress: Message, session: dict, height: int
+) -> None:
+    """Download the tapped quality: combined format if it fits, else merge."""
+    url, base, formats, title = (
+        session["url"],
+        session["base"],
+        session["formats"],
+        session["title"],
+    )
+
+    async def finish(text: str | None = None) -> None:
+        try:
+            if text:
+                await progress.edit_text(text)
+            else:
+                await progress.delete()
+        except Exception:
+            pass
+
+    async with _new_client() as client:
+        combined = [
+            f
+            for f in formats
+            if _has_video(f) and _has_audio(f) and int(f.get("height") or 0) == height
+        ]
+        if combined:
+            best = max(combined, key=lambda f: _fmt_size(f) or 0)
+            if _fmt_size(best) is None or _fmt_size(best) <= MAX_SEND_BYTES:
+                result = await _fetch_and_send(message, client, best["url"], "video", title)
+                if result == "sent":
+                    await finish()
+                    return
+                if result == "failed":
+                    await finish(TXT_FAILED)
+                    return
+                # too_big: fall through to merge (smaller encode) / link below
+
+        # Separate streams (typical YouTube) or oversized combined: merge.
+        try:
+            await progress.edit_text(TXT_MERGING)
+        except Exception:
+            pass
+        for merge_base in [base] + [s for s in YTDLP_SERVERS if s != base]:
+            job = await _ytdlp_merge(client, merge_base, url, height=height)
+            if not job:
+                continue
+            file_url = job["file_url"]
+            if not file_url.startswith("http"):
+                file_url = merge_base + file_url
+            size = job.get("filesize")
+            if isinstance(size, (int, float)) and size > MAX_SEND_BYTES:
+                await finish(TXT_TOO_BIG.format(url=file_url))
+                return
+            result = await _fetch_and_send(
+                message, client, file_url, "video", job.get("title") or title
+            )
+            if result == "sent":
+                await finish()
+                return
+            if result == "too_big":
+                await finish(TXT_TOO_BIG.format(url=file_url))
+                return
+            break  # merge produced a file but sending failed; don't retry blindly
+
+        # Merge unavailable: if a combined format exists, hand over its link.
+        if combined:
+            best = max(combined, key=lambda f: _fmt_size(f) or 0)
+            await finish(TXT_TOO_BIG.format(url=best["url"]))
+            return
+
+    await finish(TXT_FAILED)
+
+
+async def _download_audio(
+    message: Message, progress: Message, session: dict
+) -> None:
+    """Audio only: best audio stream from resolve, else cobalt audio mode."""
+    url, formats, title = session["url"], session["formats"], session["title"]
+
+    async def finish(text: str | None = None) -> None:
+        try:
+            if text:
+                await progress.edit_text(text)
+            else:
+                await progress.delete()
+        except Exception:
+            pass
+
+    async with _new_client() as client:
+        audio_only = [f for f in formats if _has_audio(f) and not _has_video(f)]
+        if audio_only:
+            best = max(
+                audio_only,
+                key=lambda f: (f.get("abr") or 0, _fmt_size(f) or 0),
+            )
+            ext = (best.get("ext") or "mp3").lstrip(".")
+            result = await _fetch_and_send(
+                message, client, best["url"], "audio", title, f".{ext}"
+            )
+            if result == "sent":
+                await finish()
+                return
+            if result == "too_big":
+                await finish(TXT_TOO_BIG.format(url=best["url"]))
+                return
+            # failed: try cobalt below
+
+        cob = await _cobalt(client, url, audio_only=True)
+        if cob:
+            result = await _fetch_and_send(
+                message, client, cob["url"], "audio", title, ".mp3"
+            )
+            if result == "sent":
+                await finish()
+                return
+            if result == "too_big":
+                await finish(TXT_TOO_BIG.format(url=cob["url"]))
+                return
+
+    await finish(TXT_NO_AUDIO)
 
 
 # --------------------------------------------------------------- handlers --
@@ -401,6 +592,50 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         except Exception:
             pass
     finally:
+        # Released once buttons are shown; the callback re-acquires it.
+        _busy_users.discard(user_id)
+
+
+async def on_quality_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    message = query.message
+    if message is None:
+        return
+
+    session = _sessions.get(message.chat_id)
+    if not session or time.time() - session["ts"] > SESSION_TTL:
+        _sessions.pop(message.chat_id, None)
+        try:
+            await message.edit_text(TXT_STALE)
+        except Exception:
+            pass
+        return
+
+    user_id = update.effective_user.id
+    if user_id in _busy_users:
+        await query.answer(TXT_BUSY, show_alert=True)
+        return
+
+    _busy_users.add(user_id)
+    try:
+        # Turn the choice message into the progress message (drops buttons).
+        try:
+            await message.edit_text(TXT_DOWNLOADING)
+        except Exception:
+            pass
+        await message.chat.send_action(ChatAction.UPLOAD_VIDEO)
+        if query.data == "dl:audio":
+            await _download_audio(message, message, session)
+        else:
+            height = int(query.data.rsplit(":", 1)[1])
+            await _download_quality(message, message, session, height)
+    except Exception:
+        try:
+            await message.reply_text(TXT_FAILED)
+        except Exception:
+            pass
+    finally:
         _busy_users.discard(user_id)
 
 
@@ -410,6 +645,7 @@ def main() -> None:
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(on_quality_tap, pattern=r"^dl:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
 
     if WEBHOOK_URL:
